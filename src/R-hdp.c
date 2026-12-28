@@ -65,6 +65,7 @@
  *              which in matlab is a numsample x numpredict array of doubles.
  */
 
+#include <Rmath.h> /* lgammafn */
 #include "R-hdp.h"
 
 
@@ -235,7 +236,10 @@ int hdp_delclass(HDP *hdp, int cc) {
 }
 
 /***************************************************************************/
-double hdp_likelihood(HDP *hdp) {
+/* Log probability of the observations in active DPs, computed one data
+ * item at a time.  hdp_likelihood() calls this only when a DP that holds
+ * data is not active. */
+static double hdp_likelihood_items(HDP *hdp) {
   DP *alldp, *dp;
   SS *datass;
   HH hh;
@@ -245,7 +249,6 @@ double hdp_likelihood(HDP *hdp) {
   int ii, jj;
   double lik;
 
-  rdebug0(1,"likelihood: ");
   /* remove all data items from their classes */
   numdp   = hdp->numdp;
   alldp   = hdp->dp;
@@ -272,6 +275,55 @@ double hdp_likelihood(HDP *hdp) {
       datacc  = dp->datacc;
       for ( ii = 0 ; ii < numdata ; ii++ )
         lik += adddatalik(hh,classqq[datacc[ii]],datass[ii]);
+    }
+  }
+  return lik;
+} /* hdp_likelihood_items */
+
+double hdp_likelihood(HDP *hdp) {
+  HH hh;
+  QQ *classqq, qq;
+  int numdp, *dpstate, numclass, numdim;
+  int jj, cc, tt;
+  double lik, lgeta0;
+
+  rdebug0(1,"likelihood: ");
+  numdp   = hdp->numdp;
+  dpstate = hdp->dpstate;
+  for ( jj = 0 ; jj < numdp ; jj++ ) {
+    if ( dpstate[jj] != ACTIVE && hdp->dp[jj].numdata > 0 ) {
+      /* classqq may then count data items that are not part of the
+       * likelihood, so the counts alone are not enough */
+      lik = hdp_likelihood_items(hdp);
+      rdebug1(1,"%1.3g. ",lik);
+      return lik;
+    }
+  }
+  /* Every DP that holds data is active, so classqq counts exactly the
+   * data items in the likelihood.  Adding the items of a class one at a
+   * time, as hdp_likelihood_items() does, multiplies predictive
+   * probabilities that telescope to a ratio of gamma functions, so the
+   * log probability depends only on the counts:
+   *   sum over classes cc of
+   *     lgamma(eta[0]) - lgamma(eta[0] + qq[0])
+   *     + sum over categories tt of
+   *         lgamma(eta[tt] + qq[tt]) - lgamma(eta[tt])
+   * where qq = classqq[cc].  This takes numclass * numdim steps instead
+   * of two passes over all data items.  The result differs from that of
+   * hdp_likelihood_items() only by floating point rounding. */
+  hh       = hdp->base->hh;
+  classqq  = hdp->base->classqq;
+  numclass = hdp->base->numclass;
+  numdim   = hh.numdim;
+  lgeta0   = lgammafn(hh.eta[0]);
+  lik      = 0.0;
+  for ( cc = 0 ; cc < numclass ; cc++ ) {
+    qq = classqq[cc];
+    if ( qq[0] == 0 ) continue;
+    lik += lgeta0 - lgammafn(hh.eta[0] + qq[0]);
+    for ( tt = 1 ; tt <= numdim ; tt++ ) {
+      if ( qq[tt] > 0 )
+        lik += lgammafn(hh.eta[tt] + qq[tt]) - lgammafn(hh.eta[tt]);
     }
   }
   rdebug1(1,"%1.3g. ",lik);
