@@ -95,11 +95,14 @@ void rWriteHDP(SEXP result, HDP *hdp) {
   rWriteConparamVector(rReadListElement(result,"conparam"),hdp->conparam);
   rWriteBase(rReadListElement(result,"base"),hdp->base);
   rWriteListElement(result,"dpstate",rWriteIntVector(hdp->dpstate,hdp->numdp,0));
-  //free(hdp->ppindex);
-  //free(hdp->cpindex);
-  //free(hdp->ttindex);
-  //free(hdp->clik);
-  //free(hdp);
+  /* The functions above freed what they wrote.  Free the rest of what
+   * rReadHDP allocated. */
+  free(hdp->ppindex);
+  free(hdp->cpindex);
+  free(hdp->ttindex);
+  free(hdp->clik);
+  free(hdp->flik);
+  free(hdp);
 }
 
 /***************************************************************************/

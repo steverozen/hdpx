@@ -88,6 +88,9 @@ void rWriteDPList(SEXP result, int nn, DP *dpnew, int *dpstate, int numclass) {
       rWriteListElement(dpelt,"classnt", rWriteIntVector(dp->classnt,numclass,0));
       rWriteListElement(dpelt,"datacc", rWriteIntVector(dp->datacc,dp->numdata,1));
     }
+    /* datass is not written back, because sampling does not change it, but
+     * rReadDPList allocated it for every DP, so it must be freed here. */
+    free(dp->datass);
   UNPROTECT(1);
   }
   free(dpnew);
