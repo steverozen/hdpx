@@ -15,6 +15,8 @@
  * cpindex      List of indices of concentration parameters used by DPs
  * ttindex      List of indices into totalnd/nt arrays used by conparams.
  * clik         Internal use, vector of doubles.
+ * flik         Internal use, vector of doubles.  Marginal likelihoods of
+ *              one category in each class, cached by hdp_randdatacc.
  *
  * hdp *rReadHDP(const rArray *mcell)
  *              Reads in a HDP from a matlab struct.
@@ -82,6 +84,7 @@ HDP *rReadHDP(SEXP hdpin) {
                             result->dpstate,result->base->maxclass);
   result->conparam    = rReadConparamVector(rReadListElement(hdpin,"conparam"));
   result->clik        = malloc_and_check(sizeof(double)*result->base->maxclass);
+  result->flik        = malloc_and_check(sizeof(double)*result->base->maxclass);
   return result;
 }
 
@@ -167,6 +170,7 @@ int hdp_addclass(HDP *hdp) {
     hh    = base->hh;
     hdp_extendclass(base->classqq,numclass+1,maxclass,QQ,newclass(hh));
     hdp_extendclass(hdp->clik,    numclass+1,maxclass,double,0.0);
+    hdp_extendclass(hdp->flik,    numclass+1,maxclass,double,0.0);
     hdp_extendclass(base->beta,   numclass+1,maxclass,double,0.0);
     for ( jj = 0 ; jj < numdp ; jj++ ) {
       dp    = alldp + jj;
@@ -415,8 +419,11 @@ void hdp_randdatacc(HDP *hdp, int jj) {
   int *classnd; // , *classnt;
 
   /* temp variables */
-  int ii, cc; //deleted unused variable kk
+  int ii, cc, kk;
   double *clik;
+  /* cache of marginal likelihoods, see the comment in the loop below */
+  double *flik, eta0, etas;
+  SS prevss;
 
   base        = hdp->base;
   numclass    = base->numclass;
@@ -426,6 +433,10 @@ void hdp_randdatacc(HDP *hdp, int jj) {
   alldp       = hdp->dp;
   dp          = alldp + jj;
   clik        = hdp->clik;
+  flik        = hdp->flik;
+  eta0        = hh.eta[0];
+  etas        = 0.0;
+  prevss      = -1; /* not a category, so the first item fills the cache */
 
   rdebug1(2,"jj %d\n",jj);
   rdebug0(2,"Sample datacc. ");
@@ -450,9 +461,25 @@ void hdp_randdatacc(HDP *hdp, int jj) {
     rdebugarray(3,"  old classnd","%d",classnd,numclass+1);
     classnd[cc] -= 1;
 
-    marglikelihoods(clik,hh,numclass+1,classqq,ss);
-    for ( cc = 0 ; cc <= numclass ; cc++ )
-      clik[cc] *= classnd[cc] + alpha*beta[cc];
+    /* flik[kk] is the marginal likelihood of category ss in class kk, the
+     * value that marglikelihoods() computes.  The data items of a DP are
+     * stored grouped by category (see hdp_setdata.R).  Between two
+     * consecutive items of one category the counts change in at most two
+     * classes: the class that the previous item was added to, and the
+     * class that this item was just removed from.  So flik is computed in
+     * full only when the category changes or a class is added, and
+     * otherwise only for those two classes.  Each entry is computed with
+     * the same expression as in marglikelihoods(), so the weights passed
+     * to randmult(), and therefore the sampled chain, are unchanged. */
+    if ( ss != prevss ) {
+      marglikelihoods(flik,hh,numclass+1,classqq,ss);
+      etas   = hh.eta[ss];
+      prevss = ss;
+    } else {
+      flik[cc] = (etas + classqq[cc][ss]) / (eta0 + classqq[cc][0]);
+    }
+    for ( kk = 0 ; kk <= numclass ; kk++ )
+      clik[kk] = flik[kk] * (classnd[kk] + alpha*beta[kk]);
 
     rdebugarray(3,"  clik","%1.3g",clik,numclass+1);
     datacc[ii] = cc = randmult(clik,numclass+1,1);
@@ -461,6 +488,8 @@ void hdp_randdatacc(HDP *hdp, int jj) {
     adddata(hh,classqq[cc],ss);
     classnd[cc] += 1;
     rdebugarray(3,"new classnd","%d",classnd,numclass+1);
+    /* keep the cache current for the next item */
+    flik[cc] = (etas + classqq[cc][ss]) / (eta0 + classqq[cc][0]);
 
     /* increase number of classes if necessary */
     if ( cc == numclass ) {
@@ -470,6 +499,9 @@ void hdp_randdatacc(HDP *hdp, int jj) {
       // classnt  = dp->classnt;
       beta     = pp == -1 ? base->beta : alldp[pp].beta;
       clik     = hdp->clik;
+      /* flik has a new entry and may have moved: fill it again */
+      flik     = hdp->flik;
+      prevss   = -1;
     }
   }
 }

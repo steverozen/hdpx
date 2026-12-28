@@ -14,6 +14,7 @@ typedef struct {
   DP *dp; /* in top down order! */
   CONPARAM *conparam;
   double *clik;
+  double *flik; /* marginal likelihoods cached by hdp_randdatacc */
   int *dpstate, *ppindex, *cpindex, *ttindex;
 } HDP;
 
