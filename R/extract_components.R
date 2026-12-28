@@ -91,7 +91,12 @@ first_merge <- function(ccc, cdc, threshold = 0.99) {
   }
 
   clust_label <- 1:ncol(ccc)
-  clust_cos <- lsa::cosine(ccc)
+  # Cosine similarity between every pair of columns, as a matrix product.
+  # lsa::cosine(ccc) gives the same matrix to within floating point
+  # rounding, but it loops over the pairs of columns in R, which is slow
+  # when ccc has thousands of columns.
+  col_norm <- sqrt(colSums(ccc^2))
+  clust_cos <- crossprod(ccc) / tcrossprod(col_norm)
   clust_same <- (clust_cos > threshold & lower.tri(clust_cos))
   same <- which(clust_same, arr.ind = TRUE) # merge these columns
   if (length(same) > 0) {
