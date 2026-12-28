@@ -14,7 +14,8 @@ typedef struct {
   DP *dp; /* in top down order! */
   CONPARAM *conparam;
   double *clik;
-  double *flik; /* marginal likelihoods cached by hdp_randdatacc */
+  double *ab;   /* alpha * beta[k] of the DP that hdp_randdatacc is sampling */
+  int *ord;     /* order in which hdp_randdatacc scans the classes */
   int *dpstate, *ppindex, *cpindex, *ttindex;
 } HDP;
 

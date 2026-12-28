@@ -15,8 +15,10 @@
  * cpindex      List of indices of concentration parameters used by DPs
  * ttindex      List of indices into totalnd/nt arrays used by conparams.
  * clik         Internal use, vector of doubles.
- * flik         Internal use, vector of doubles.  Marginal likelihoods of
- *              one category in each class, cached by hdp_randdatacc.
+ * ab           Internal use, vector of doubles.  alpha * beta[k] of the
+ *              DP that hdp_randdatacc is sampling.
+ * ord          Internal use, vector of ints.  The order in which
+ *              hdp_randdatacc scans the classes.
  *
  * hdp *rReadHDP(const rArray *mcell)
  *              Reads in a HDP from a matlab struct.
@@ -85,7 +87,8 @@ HDP *rReadHDP(SEXP hdpin) {
                             result->dpstate,result->base->maxclass);
   result->conparam    = rReadConparamVector(rReadListElement(hdpin,"conparam"));
   result->clik        = malloc_and_check(sizeof(double)*result->base->maxclass);
-  result->flik        = malloc_and_check(sizeof(double)*result->base->maxclass);
+  result->ab          = malloc_and_check(sizeof(double)*result->base->maxclass);
+  result->ord         = malloc_and_check(sizeof(int)*result->base->maxclass);
   return result;
 }
 
@@ -101,7 +104,8 @@ void rWriteHDP(SEXP result, HDP *hdp) {
   free(hdp->cpindex);
   free(hdp->ttindex);
   free(hdp->clik);
-  free(hdp->flik);
+  free(hdp->ab);
+  free(hdp->ord);
   free(hdp);
 }
 
@@ -174,7 +178,8 @@ int hdp_addclass(HDP *hdp) {
     hh    = base->hh;
     hdp_extendclass(base->classqq,numclass+1,maxclass,QQ,newclass(hh));
     hdp_extendclass(hdp->clik,    numclass+1,maxclass,double,0.0);
-    hdp_extendclass(hdp->flik,    numclass+1,maxclass,double,0.0);
+    hdp_extendclass(hdp->ab,      numclass+1,maxclass,double,0.0);
+    hdp_extendclass(hdp->ord,     numclass+1,maxclass,int,0);
     hdp_extendclass(base->beta,   numclass+1,maxclass,double,0.0);
     for ( jj = 0 ; jj < numdp ; jj++ ) {
       dp    = alldp + jj;
@@ -462,6 +467,27 @@ void hdp_collecttotal(HDP *hdp, int jj) {
   conparam[cp].totalnt[tt] = nt;
 }
 
+/* Number of data items after which hdp_randdatacc computes the class weights
+ * and their sum again in full, to limit the rounding error in the running
+ * sum. */
+#define HDP_WEIGHT_REFRESH 1024
+
+/* Prepare the scan of the classes of one DP: set ab[kk] = alpha * beta[kk]
+ * and put the classes 0 .. numclass in ord[], in order of decreasing classnd.
+ * Classes with equal classnd keep their index order, and the empty class
+ * numclass has classnd 0, so it is always the last entry of ord[]. */
+static void hdp_setscan(double *ab, int *ord, double alpha, const double *beta,
+                        const int *classnd, int numclass) {
+  int kk, ll, nd;
+  for ( kk = 0 ; kk <= numclass ; kk++ ) {
+    ab[kk] = alpha * beta[kk];
+    nd = classnd[kk];
+    for ( ll = kk ; ll > 0 && classnd[ord[ll-1]] < nd ; ll-- )
+      ord[ll] = ord[ll-1];
+    ord[ll] = kk;
+  }
+}
+
 void hdp_randdatacc(HDP *hdp, int jj) {
   /* variables to be read in from hdp struct */
   BASE *base;
@@ -474,10 +500,11 @@ void hdp_randdatacc(HDP *hdp, int jj) {
   int *classnd; // , *classnt;
 
   /* temp variables */
-  int ii, cc, kk;
-  double *clik;
-  /* cache of marginal likelihoods, see the comment in the loop below */
-  double *flik, eta0, etas;
+  int ii, cc, kk, ll;
+  /* class weights, their running sum, and the scan order: see the comment
+   * in the loop below */
+  double *clik, *ab, eta0, etas, total, wnew, mass;
+  int *ord, sincefull;
   SS prevss;
 
   base        = hdp->base;
@@ -488,10 +515,13 @@ void hdp_randdatacc(HDP *hdp, int jj) {
   alldp       = hdp->dp;
   dp          = alldp + jj;
   clik        = hdp->clik;
-  flik        = hdp->flik;
+  ab          = hdp->ab;
+  ord         = hdp->ord;
   eta0        = hh.eta[0];
   etas        = 0.0;
-  prevss      = -1; /* not a category, so the first item fills the cache */
+  total       = 0.0;
+  sincefull   = 0;
+  prevss      = -1; /* not a category, so the first item computes all weights */
 
   rdebug1(2,"jj %d\n",jj);
   rdebug0(2,"Sample datacc. ");
@@ -503,6 +533,9 @@ void hdp_randdatacc(HDP *hdp, int jj) {
   // classnt    = dp->classnt;
   alpha      = dp->alpha;
   beta       = ( pp == -1 ) ? base->beta : alldp[pp].beta;
+
+  if ( numdata > 0 )
+    hdp_setscan(ab,ord,alpha,beta,classnd,numclass);
 
   for ( ii = 0 ; ii < numdata ; ii++ ) {
     ss = datass[ii];
@@ -516,35 +549,60 @@ void hdp_randdatacc(HDP *hdp, int jj) {
     rdebugarray(3,"  old classnd","%d",classnd,numclass+1);
     classnd[cc] -= 1;
 
-    /* flik[kk] is the marginal likelihood of category ss in class kk, the
-     * value that marglikelihoods() computes.  The data items of a DP are
-     * stored grouped by category (see hdp_setdata.R).  Between two
-     * consecutive items of one category the counts change in at most two
-     * classes: the class that the previous item was added to, and the
-     * class that this item was just removed from.  So flik is computed in
-     * full only when the category changes or a class is added, and
-     * otherwise only for those two classes.  Each entry is computed with
-     * the same expression as in marglikelihoods(), so the weights passed
-     * to randmult(), and therefore the sampled chain, are unchanged. */
-    if ( ss != prevss ) {
-      marglikelihoods(flik,hh,numclass+1,classqq,ss);
-      etas   = hh.eta[ss];
-      prevss = ss;
+    /* clik[kk] is the weight of class kk for this item: the marginal
+     * likelihood of category ss in class kk (the value that
+     * marglikelihoods() computes) times (classnd[kk] + alpha*beta[kk]).
+     * total is the sum of the weights.
+     *
+     * The data items of a DP are stored grouped by category (see
+     * hdp_setdata.R).  Between two consecutive items of one category the
+     * counts change in at most two classes: the class that the previous
+     * item was added to, and the class that this item was just removed
+     * from.  So the weights and their sum are computed in full only when
+     * the category changes, when a class is added, or after
+     * HDP_WEIGHT_REFRESH items.  Otherwise only the weights of those two
+     * classes are computed, and total is adjusted by the change.
+     *
+     * The class is then drawn by scanning the classes in the order ord[],
+     * the classes with the most data items of this DP first, so that the
+     * scan usually stops after a few classes.  The draw has the same
+     * probabilities as randmult(clik,numclass+1,1), apart from rounding in
+     * total, but it maps the uniform random number to a class in a
+     * different order.  The sampled chain is therefore a different
+     * realization of the same Markov chain than the one sampled by scanning
+     * the classes in index order. */
+    if ( ss != prevss || sincefull >= HDP_WEIGHT_REFRESH ) {
+      etas  = hh.eta[ss];
+      total = 0.0;
+      for ( kk = 0 ; kk <= numclass ; kk++ ) {
+        clik[kk] = (etas + classqq[kk][ss]) / (eta0 + classqq[kk][0])
+                   * (classnd[kk] + ab[kk]);
+        total   += clik[kk];
+      }
+      prevss    = ss;
+      sincefull = 0;
     } else {
-      flik[cc] = (etas + classqq[cc][ss]) / (eta0 + classqq[cc][0]);
+      wnew     = (etas + classqq[cc][ss]) / (eta0 + classqq[cc][0])
+                 * (classnd[cc] + ab[cc]);
+      total   += wnew - clik[cc];
+      clik[cc] = wnew;
     }
-    for ( kk = 0 ; kk <= numclass ; kk++ )
-      clik[kk] = flik[kk] * (classnd[kk] + alpha*beta[kk]);
+    sincefull ++;
 
     rdebugarray(3,"  clik","%1.3g",clik,numclass+1);
-    datacc[ii] = cc = randmult(clik,numclass+1,1);
+    /* If the scan passes all the other classes, the item goes to the last
+     * class in ord[], which is the empty class numclass. */
+    mass = unif_rand() * total;
+    for ( ll = 0 ; ll < numclass ; ll++ ) {
+      mass -= clik[ord[ll]];
+      if ( mass <= 0.0 ) break;
+    }
+    datacc[ii] = cc = ord[ll];
 
     rdebug1(3,"add data. newcc %d. ",cc);
     adddata(hh,classqq[cc],ss);
     classnd[cc] += 1;
     rdebugarray(3,"new classnd","%d",classnd,numclass+1);
-    /* keep the cache current for the next item */
-    flik[cc] = (etas + classqq[cc][ss]) / (eta0 + classqq[cc][0]);
 
     /* increase number of classes if necessary */
     if ( cc == numclass ) {
@@ -553,10 +611,19 @@ void hdp_randdatacc(HDP *hdp, int jj) {
       classnd  = dp->classnd;
       // classnt  = dp->classnt;
       beta     = pp == -1 ? base->beta : alldp[pp].beta;
+      /* the vectors have a new entry and may have moved: set up the scan
+       * again and compute all weights for the next item */
       clik     = hdp->clik;
-      /* flik has a new entry and may have moved: fill it again */
-      flik     = hdp->flik;
+      ab       = hdp->ab;
+      ord      = hdp->ord;
+      hdp_setscan(ab,ord,alpha,beta,classnd,numclass);
       prevss   = -1;
+    } else {
+      /* keep the weight of class cc and the sum current for the next item */
+      wnew     = (etas + classqq[cc][ss]) / (eta0 + classqq[cc][0])
+                 * (classnd[cc] + ab[cc]);
+      total   += wnew - clik[cc];
+      clik[cc] = wnew;
     }
   }
 }
