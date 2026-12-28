@@ -8,6 +8,8 @@
 
 double randgamma(double rr);
 
+double randgamma_exact(double rr);
+
 int randnumtable(double alpha, int numdata);
 
 void randdir(double *pi, double *alpha, int veclength, int skip);

@@ -50,7 +50,9 @@
  * void hdp_iterate(HDP *hdp, double *iterlik, int numiter, int doconparam,
  *     int dolik)
  *              Samples HDP using beta auxiliary variable method for numiter
- *              iterations.  If doconparam>0 then also samples concentration
+ *              iterations.  The class assignments are sampled in blocks,
+ *              see "Blocked sampling of class assignments" below.
+ *              If doconparam>0 then also samples concentration
  *              parameters, for doconparam number of iterations each time.
  *              If dolik is 1 then also calculates and returns the log
  *              probability of data items associated with activated DPs in
@@ -488,19 +490,23 @@ static void hdp_setscan(double *ab, int *ord, double alpha, const double *beta,
   }
 }
 
-void hdp_randdatacc(HDP *hdp, int jj) {
+/* Samples the class of data items of DP jj, one item at a time.  The items
+ * are sel[0], ..., sel[numsel-1], in that order, or the first numsel items
+ * in the stored order if sel is NULL. */
+static void hdp_randdatacc_items(HDP *hdp, int jj, const int *sel,
+                                 int numsel) {
   /* variables to be read in from hdp struct */
   BASE *base;
   DP *alldp, *dp; //deleted unused variable *par
   HH hh;
   QQ *classqq;
   SS *datass, ss;
-  int numclass, *datacc, numdata, pp; // numdp,
+  int numclass, *datacc, pp; // numdp,
   double alpha, *beta;
   int *classnd; // , *classnt;
 
   /* temp variables */
-  int ii, cc, kk, ll;
+  int ii, cc, kk, ll, tt;
   /* class weights, their running sum, and the scan order: see the comment
    * in the loop below */
   double *clik, *ab, eta0, etas, total, wnew, mass;
@@ -526,7 +532,6 @@ void hdp_randdatacc(HDP *hdp, int jj) {
   rdebug1(2,"jj %d\n",jj);
   rdebug0(2,"Sample datacc. ");
   pp         = hdp->ppindex[jj];
-  numdata    = dp->numdata;
   datass     = dp->datass;
   datacc     = dp->datacc;
   classnd    = dp->classnd;
@@ -534,10 +539,11 @@ void hdp_randdatacc(HDP *hdp, int jj) {
   alpha      = dp->alpha;
   beta       = ( pp == -1 ) ? base->beta : alldp[pp].beta;
 
-  if ( numdata > 0 )
+  if ( numsel > 0 )
     hdp_setscan(ab,ord,alpha,beta,classnd,numclass);
 
-  for ( ii = 0 ; ii < numdata ; ii++ ) {
+  for ( tt = 0 ; tt < numsel ; tt++ ) {
+    ii = ( sel == NULL ) ? tt : sel[tt];
     ss = datass[ii];
     cc = datacc[ii];
     rdebug4(3,"\n  DP %d item %d oldcc %d numclass %d.\n",
@@ -629,10 +635,526 @@ void hdp_randdatacc(HDP *hdp, int jj) {
 }
 
 /***************************************************************************/
+
+/* Samples the class of every data item of DP jj. */
+void hdp_randdatacc(HDP *hdp, int jj) {
+  hdp_randdatacc_items(hdp,jj,NULL,hdp->dp[jj].numdata);
+}
+
+/***************************************************************************/
+/* Blocked sampling of class assignments
+ *
+ * hdp_randdatacc samples the class of one data item at a time, with the
+ * class weights of the DP and the category probabilities of the classes
+ * integrated out.  Every item then costs a pass over the classes and an
+ * update of the counts.  hdp_blocksweep instead draws these two sets of
+ * parameters and samples all items of a DP given them:
+ *
+ *   phi[kk]   ~ Dirichlet(eta + classqq[kk]), the category probabilities of
+ *               class kk, drawn once per sweep,
+ *   theta     ~ Dirichlet(classnd + alpha * beta), the class weights of the
+ *               DP, drawn when the DP is sampled.
+ *
+ * Given phi and theta the items of the DP are independent, and all items of
+ * one category have the same class probabilities, proportional to
+ * theta[kk] * phi[kk][ss].  The items of a category are therefore divided
+ * over the classes by one multinomial draw.  The cost depends mostly on the
+ * number of categories with data, and much less on the number of items.
+ * phi and theta are drawn from their conditional distributions given the
+ * current state and are discarded after use, so they are auxiliary
+ * variables, and the update leaves the same distribution of the class
+ * assignments invariant as hdp_randdatacc does.
+ *
+ * The multinomial draw is over the classes that exist, so it cannot create
+ * a class.  For the update to be reversible it must then also not empty a
+ * class, because the reverse move would have to create one.  Only a DP that
+ * holds all items of a class can empty it.  For such a class one of two
+ * rules applies, depending on the number of items that the DP has in it:
+ *
+ *   at most HDP_EXCL_FREEZE items   These items keep their class, and the
+ *                                   other items of the DP cannot join it.
+ *   more than HDP_EXCL_FREEZE items The class takes part in the draw.  The
+ *                                   draw for the whole DP is rejected, and
+ *                                   the DP keeps its assignments, if the
+ *                                   draw leaves HDP_EXCL_FREEZE items or
+ *                                   fewer in the class.
+ *
+ * After an accepted draw each class falls under the same rule as before it,
+ * so the reverse draw has the same set of possible outcomes.  That makes
+ * the draw a Metropolis-Hastings step with acceptance probability 1 for the
+ * outcomes that are not rejected.
+ *
+ * Classes are created and emptied by hdp_randdatacc_thin, which applies the
+ * update of hdp_randdatacc to a random subset of the items in every sweep.
+ * Each item is in the subset with probability 1/stride.  The R option
+ * hdpx.collapsed.stride sets the stride.  Setting the R option hdpx.blocked
+ * to FALSE turns the blocked update off.  The sampler is then that of
+ * hdp_randdatacc alone.
+ *
+ * A DP is sampled in blocks only if its data items are sorted by category,
+ * as hdp_setdata.R stores them.  The other DPs are sampled by
+ * hdp_randdatacc alone. */
+
+/* Categories with at least this many items to assign are divided over the
+ * classes by binomial draws.  Smaller ones draw a class for each item. */
+#define HDP_BLOCK_BINOM    64
+/* See the comment above. */
+#define HDP_EXCL_FREEZE    4
+/* Stride used when the R option hdpx.collapsed.stride is not set. */
+#define HDP_STRIDE_DEFAULT 16
+
+/* What the blocked update of one DP does with a class. */
+#define BK_NONE   0  /* has no items: not in the draw */
+#define BK_OPEN   1  /* other DPs have items in it: in the draw */
+#define BK_FROZEN 2  /* only this DP has items in it, and few: not in the
+                      * draw, and its items stay */
+#define BK_KEEP   3  /* only this DP has items in it, and many: in the draw,
+                      * which is rejected if too few items stay */
+
+typedef struct {
+  int numdim;       /* number of categories */
+  int numdp;
+  int stride;       /* see hdp_randdatacc_thin */
+  int blocked;      /* 0 turns hdp_blocksweep off */
+  int cap;          /* number of classes that the vectors below have room for */
+  int **cellstart;  /* cellstart[jj][ss-1] is the index of the first item of
+                     * category ss in DP jj, and cellstart[jj][numdim] is
+                     * numdata.  NULL for a DP that is not sampled in
+                     * blocks. */
+  double *phi;      /* phi[(ss-1)*cap + kk]: probability of category ss in
+                     * class kk */
+  int *newqq;       /* newqq[kk*(numdim+1) + ss]: the counts of classqq[kk],
+                     * built up again during the sweep */
+  int *tot;         /* tot[kk]: current number of items in class kk */
+  int *kind;        /* kind[kk]: one of the BK_ values */
+  /* The classes in the draw for the current DP, in order of decreasing
+   * weight */
+  int *cls;         /* class index */
+  double *gg;       /* weight, theta without normalization */
+  double *ww;       /* weight times the probability of the current category */
+  int *newnd;       /* number of items that the draw gives to the class */
+  int *cnt;         /* cnt[(ss-1)*cap + ll]: the same for category ss alone */
+  int *sel;         /* the items that hdp_randdatacc_thin chose, in the order
+                     * in which they are sampled */
+} BLOCK;
+
+static int hdp_getintoption(const char *name, int deflt, int minimum) {
+  SEXP opt;
+  int value;
+  opt = GetOption1(install(name));
+  if ( ( isInteger(opt) || isReal(opt) || isLogical(opt) ) &&
+       length(opt) == 1 ) {
+    value = asInteger(opt);
+    if ( value != NA_INTEGER && value >= minimum ) return value;
+  }
+  return deflt;
+}
+
+static BLOCK *hdp_blocknew(HDP *hdp) {
+  BLOCK *blk;
+  DP *dp;
+  SS *datass;
+  int jj, ii, ss, numdim, numdp, numdata, maxdata, sorted, *cs;
+
+  blk            = malloc_and_check(sizeof(BLOCK));
+  blk->numdim    = numdim = hdp->base->hh.numdim;
+  blk->numdp     = numdp  = hdp->numdp;
+  blk->stride    = hdp_getintoption("hdpx.collapsed.stride",
+                                    HDP_STRIDE_DEFAULT,1);
+  blk->blocked   = hdp_getintoption("hdpx.blocked",1,0);
+  blk->cap       = 0;
+  blk->phi       = NULL;
+  blk->newqq     = NULL;
+  blk->tot       = NULL;
+  blk->kind      = NULL;
+  blk->cls       = NULL;
+  blk->gg        = NULL;
+  blk->ww        = NULL;
+  blk->newnd     = NULL;
+  blk->cnt       = NULL;
+  blk->cellstart = malloc_and_check(sizeof(int *)*(numdp > 0 ? numdp : 1));
+  maxdata        = 1;
+  for ( jj = 0 ; jj < numdp ; jj++ ) {
+    blk->cellstart[jj] = NULL;
+    dp      = hdp->dp + jj;
+    numdata = dp->numdata;
+    if ( !blk->blocked || hdp->dpstate[jj] != ACTIVE || numdata == 0 )
+      continue;
+    datass = dp->datass;
+    sorted = ( datass[0] >= 1 && datass[numdata-1] <= numdim );
+    for ( ii = 1 ; sorted && ii < numdata ; ii++ )
+      sorted = ( datass[ii] >= datass[ii-1] );
+    if ( !sorted ) continue;
+    cs = malloc_and_check(sizeof(int)*(numdim+1));
+    ii = 0;
+    for ( ss = 1 ; ss <= numdim ; ss++ ) {
+      cs[ss-1] = ii;
+      while ( ii < numdata && datass[ii] == ss ) ii++;
+    }
+    cs[numdim] = numdata;
+    blk->cellstart[jj] = cs;
+    if ( numdata > maxdata ) maxdata = numdata;
+  }
+  blk->sel = malloc_and_check(sizeof(int)*maxdata);
+  return blk;
+}
+
+static void hdp_blockfreevectors(BLOCK *blk) {
+  free(blk->phi);
+  free(blk->newqq);
+  free(blk->tot);
+  free(blk->kind);
+  free(blk->cls);
+  free(blk->gg);
+  free(blk->ww);
+  free(blk->newnd);
+  free(blk->cnt);
+}
+
+static void hdp_blockfree(BLOCK *blk) {
+  int jj;
+  hdp_blockfreevectors(blk);
+  for ( jj = 0 ; jj < blk->numdp ; jj++ )
+    free(blk->cellstart[jj]);
+  free(blk->cellstart);
+  free(blk->sel);
+  free(blk);
+}
+
+/* Make room for numclass classes. */
+static void hdp_blockfit(BLOCK *blk, int numclass) {
+  int cap, numdim;
+  if ( numclass <= blk->cap ) return;
+  hdp_blockfreevectors(blk);
+  numdim     = blk->numdim;
+  blk->cap   = cap = 2 * numclass;
+  blk->phi   = malloc_and_check(sizeof(double)*cap*numdim);
+  blk->newqq = malloc_and_check(sizeof(int)*cap*(numdim+1));
+  blk->tot   = malloc_and_check(sizeof(int)*cap);
+  blk->kind  = malloc_and_check(sizeof(int)*cap);
+  blk->cls   = malloc_and_check(sizeof(int)*cap);
+  blk->gg    = malloc_and_check(sizeof(double)*cap);
+  blk->ww    = malloc_and_check(sizeof(double)*cap);
+  blk->newnd = malloc_and_check(sizeof(int)*cap);
+  blk->cnt   = malloc_and_check(sizeof(int)*cap*numdim);
+}
+
+/* The blocked update of DP jj.  See the comment at the top of this
+ * section. */
+static void hdp_blockdp(BLOCK *blk, HDP *hdp, int jj) {
+  BASE *base;
+  DP *dp;
+  SS *datass;
+  double alpha, *beta, *phi, *gg, *ww, weight, total, mass, rest, prob;
+  int numclass, numdim, numdata, cap, pp;
+  int *classnd, *datacc, *cs, *tot, *kind, *cls, *newnd, *newqq, *cnt;
+  int kk, ll, ss, ii, lo, hi, nd, numcls, numfree, left, xx;
+  int anyfrozen, anykeep, accept;
+
+  base     = hdp->base;
+  numclass = base->numclass;
+  numdim   = blk->numdim;
+  cap      = blk->cap;
+  dp       = hdp->dp + jj;
+  pp       = hdp->ppindex[jj];
+  alpha    = dp->alpha;
+  beta     = ( pp == -1 ) ? base->beta : hdp->dp[pp].beta;
+  numdata  = dp->numdata;
+  datass   = dp->datass;
+  datacc   = dp->datacc;
+  classnd  = dp->classnd;
+  cs       = blk->cellstart[jj];
+  tot      = blk->tot;
+  kind     = blk->kind;
+  cls      = blk->cls;
+  gg       = blk->gg;
+  ww       = blk->ww;
+  newnd    = blk->newnd;
+  newqq    = blk->newqq;
+
+  /* Decide what to do with each class, and draw the weight of each class
+   * in the draw.  The weights are gamma variables, which are Dirichlet
+   * distributed after division by their sum.  The division is left out
+   * because only the ratios of the weights matter.  Classes are kept in
+   * order of decreasing weight so that the scans below are short. */
+  numcls    = 0;
+  anyfrozen = 0;
+  anykeep   = 0;
+  for ( kk = 0 ; kk < numclass ; kk++ ) {
+    nd = classnd[kk];
+    if ( tot[kk] > nd ) {
+      kind[kk] = BK_OPEN;
+    } else if ( nd == 0 ) {
+      kind[kk] = BK_NONE;
+    } else if ( nd <= HDP_EXCL_FREEZE ) {
+      kind[kk]  = BK_FROZEN;
+      anyfrozen = 1;
+    } else {
+      kind[kk] = BK_KEEP;
+      anykeep  = 1;
+    }
+    if ( kind[kk] == BK_OPEN || kind[kk] == BK_KEEP ) {
+      weight = randgamma_exact(nd + alpha*beta[kk]);
+      if ( weight > 0.0 ) {
+        for ( ll = numcls ; ll > 0 && gg[ll-1] < weight ; ll-- ) {
+          gg[ll]  = gg[ll-1];
+          cls[ll] = cls[ll-1];
+        }
+        gg[ll]  = weight;
+        cls[ll] = kk;
+        numcls ++;
+      }
+    }
+  }
+  for ( ll = 0 ; ll < numcls ; ll++ )
+    newnd[ll] = 0;
+
+  /* Draw the new assignments, one category at a time, into cnt.  The
+   * state is not changed yet.  If no class is in the draw, every item of
+   * the DP is in a BK_FROZEN class and nothing changes. */
+  accept = ( numcls > 0 );
+  for ( ss = 1 ; accept && ss <= numdim ; ss++ ) {
+    lo      = cs[ss-1];
+    hi      = cs[ss];
+    numfree = hi - lo;
+    if ( anyfrozen ) {
+      for ( ii = lo ; ii < hi ; ii++ )
+        numfree -= ( kind[datacc[ii]] == BK_FROZEN );
+    }
+    if ( numfree == 0 ) continue;
+    phi   = blk->phi + (ss-1)*cap;
+    cnt   = blk->cnt + (ss-1)*cap;
+    total = 0.0;
+    for ( ll = 0 ; ll < numcls ; ll++ ) {
+      cnt[ll] = 0;
+      total  += ww[ll] = gg[ll] * phi[cls[ll]];
+    }
+    if ( !( total > 0.0 ) || !R_FINITE(total) ) {
+      /* Cannot happen unless the weights underflow or overflow. */
+      accept = 0;
+      break;
+    }
+    if ( numfree < HDP_BLOCK_BINOM ) {
+      for ( ii = 0 ; ii < numfree ; ii++ ) {
+        mass = unif_rand() * total;
+        for ( ll = 0 ; ll < numcls-1 ; ll++ ) {
+          mass -= ww[ll];
+          if ( mass <= 0.0 ) break;
+        }
+        cnt[ll] ++;
+      }
+    } else {
+      /* A multinomial draw as a sequence of binomial draws: class ll gets
+       * each of the items that are left with probability ww[ll] divided by
+       * the summed weight of classes ll and later. */
+      rest = total;
+      left = numfree;
+      for ( ll = 0 ; left > 0 ; ll++ ) {
+        if ( ll == numcls-1 ) {
+          cnt[ll] = left;
+          break;
+        }
+        prob = ww[ll] / rest;
+        if ( prob >= 1.0 ) {
+          xx = left;
+        } else if ( prob > 0.0 ) {
+          xx = (int) rbinom((double) left, prob);
+        } else {
+          xx = 0;
+        }
+        cnt[ll] = xx;
+        left   -= xx;
+        rest   -= ww[ll];
+        if ( !( rest > 0.0 ) ) {
+          /* rounding left no weight for the later classes */
+          cnt[ll] += left;
+          break;
+        }
+      }
+    }
+    for ( ll = 0 ; ll < numcls ; ll++ )
+      newnd[ll] += cnt[ll];
+  }
+  if ( accept && anykeep ) {
+    for ( ll = 0 ; ll < numcls ; ll++ ) {
+      if ( kind[cls[ll]] == BK_KEEP && newnd[ll] <= HDP_EXCL_FREEZE )
+        accept = 0;
+    }
+  }
+
+  if ( !accept ) {
+    /* The DP keeps its assignments.  Count them into newqq. */
+    for ( ii = 0 ; ii < numdata ; ii++ )
+      newqq[datacc[ii]*(numdim+1) + datass[ii]] ++;
+    return;
+  }
+
+  /* Accepted: write the new assignments. */
+  for ( kk = 0 ; kk < numclass ; kk++ ) {
+    if ( kind[kk] == BK_OPEN || kind[kk] == BK_KEEP ) {
+      tot[kk]    -= classnd[kk];
+      classnd[kk] = 0;
+    }
+  }
+  for ( ll = 0 ; ll < numcls ; ll++ ) {
+    kk          = cls[ll];
+    classnd[kk] = newnd[ll];
+    tot[kk]    += newnd[ll];
+  }
+  for ( ss = 1 ; ss <= numdim ; ss++ ) {
+    lo  = cs[ss-1];
+    hi  = cs[ss];
+    if ( lo == hi ) continue;
+    cnt = blk->cnt + (ss-1)*cap;
+    if ( !anyfrozen ) {
+      /* The items of one category are interchangeable, so the classes are
+       * written in runs.  The counts add up to hi - lo. */
+      ii = lo;
+      for ( ll = 0 ; ii < hi ; ll++ ) {
+        xx = cnt[ll];
+        if ( xx == 0 ) continue;
+        kk = cls[ll];
+        newqq[kk*(numdim+1) + ss] += xx;
+        for ( ; xx > 0 ; xx-- )
+          datacc[ii++] = kk;
+      }
+    } else {
+      /* The same, leaving the items of BK_FROZEN classes as they are.  cnt
+       * was drawn only if the category has other items, and is read only
+       * for those. */
+      ll = 0;
+      for ( ii = lo ; ii < hi ; ii++ ) {
+        kk = datacc[ii];
+        if ( kind[kk] != BK_FROZEN ) {
+          while ( cnt[ll] == 0 ) ll++;
+          cnt[ll] --;
+          datacc[ii] = kk = cls[ll];
+        }
+        newqq[kk*(numdim+1) + ss] ++;
+      }
+    }
+  }
+}
+
+/* One blocked update of every DP that can be sampled in blocks. */
+static void hdp_blocksweep(BLOCK *blk, HDP *hdp) {
+  BASE *base;
+  DP *dp;
+  HH hh;
+  QQ *classqq, qq;
+  double *phi, sum;
+  int numclass, numdim, cap, numdata, *newqq, *tot, *datacc;
+  SS *datass;
+  int jj, kk, ss, ii;
+
+  base     = hdp->base;
+  numclass = base->numclass;
+  if ( !blk->blocked || numclass == 0 ) return;
+  hdp_blockfit(blk,numclass);
+  hh       = base->hh;
+  classqq  = base->classqq;
+  numdim   = blk->numdim;
+  cap      = blk->cap;
+  phi      = blk->phi;
+  newqq    = blk->newqq;
+  tot      = blk->tot;
+
+  rdebug0(2,"blocked update. ");
+  /* phi, and the class sizes.  classqq itself is not kept current during
+   * the sweep.  The new counts are collected in newqq and copied to
+   * classqq at the end. */
+  for ( kk = 0 ; kk < numclass ; kk++ ) {
+    qq  = classqq[kk];
+    sum = 0.0;
+    for ( ss = 1 ; ss <= numdim ; ss++ )
+      sum += phi[(ss-1)*cap + kk] = randgamma_exact(hh.eta[ss] + qq[ss]);
+    if ( sum > 0.0 ) {
+      for ( ss = 1 ; ss <= numdim ; ss++ )
+        phi[(ss-1)*cap + kk] /= sum;
+    }
+    tot[kk] = qq[0];
+    for ( ss = 0 ; ss <= numdim ; ss++ )
+      newqq[kk*(numdim+1) + ss] = 0;
+  }
+
+  for ( jj = hdp->numdp-1 ; jj >= 0 ; jj-- ) {
+    dp      = hdp->dp + jj;
+    numdata = dp->numdata;
+    if ( hdp->dpstate[jj] == HELDOUT || numdata == 0 ) continue;
+    if ( blk->cellstart[jj] != NULL ) {
+      hdp_blockdp(blk,hdp,jj);
+    } else {
+      /* a DP whose assignments do not change here, but whose items are in
+       * classqq */
+      datass = dp->datass;
+      datacc = dp->datacc;
+      for ( ii = 0 ; ii < numdata ; ii++ )
+        newqq[datacc[ii]*(numdim+1) + datass[ii]] ++;
+    }
+  }
+
+  for ( kk = 0 ; kk < numclass ; kk++ ) {
+    qq    = classqq[kk];
+    qq[0] = tot[kk];
+    for ( ss = 1 ; ss <= numdim ; ss++ )
+      qq[ss] = newqq[kk*(numdim+1) + ss];
+  }
+}
+
+/* The update of hdp_randdatacc for a random subset of the items of DP jj.
+ *
+ * Each category is in the subset with probability 1/stride, independently
+ * of the others, and with all of its items.  Whole categories are chosen,
+ * and not single items, because hdp_randdatacc_items computes the weights
+ * of all classes for the first item of a category and only adjusts them for
+ * the items that follow.  The chosen categories are found by jumping from
+ * one to the next with a geometric random number.
+ *
+ * The items of a chosen category are sampled in random order.  The reason
+ * is that hdp_blockdp writes the classes of the items of a category in
+ * runs, so the position of an item within its category depends on its
+ * class, and sampling the items in the stored order would make the order
+ * depend on the state.  With a random order the result is the same as if
+ * hdp_blockdp had written the classes in random order. */
+static void hdp_randdatacc_thin(BLOCK *blk, HDP *hdp, int jj) {
+  double pos, lq;
+  int numdim, numsel, *sel, *cs, lo, hi, ii, cc, dd, tmp;
+
+  cs = blk->cellstart[jj];
+  if ( cs == NULL ) {
+    /* not sampled in blocks: every item, in the stored order */
+    hdp_randdatacc(hdp,jj);
+    return;
+  }
+  numdim = blk->numdim;
+  sel    = blk->sel;
+  numsel = 0;
+  lq     = ( blk->stride > 1 ) ? log1p(-1.0 / blk->stride) : 0.0;
+  /* pos is the index, from 0, of the next chosen category */
+  pos    = ( blk->stride > 1 ) ? floor(log(unif_rand()) / lq) : 0.0;
+  while ( pos < numdim ) {
+    lo = cs[(int) pos];
+    hi = cs[(int) pos + 1];
+    for ( ii = lo ; ii < hi ; ii++ )
+      sel[numsel + ii - lo] = ii;
+    for ( cc = hi-lo-1 ; cc > 0 ; cc-- ) {
+      dd = (int) ( unif_rand() * (cc+1) );
+      if ( dd > cc ) dd = cc;
+      tmp            = sel[numsel+cc];
+      sel[numsel+cc] = sel[numsel+dd];
+      sel[numsel+dd] = tmp;
+    }
+    numsel += hi - lo;
+    pos    += ( blk->stride > 1 ) ? 1.0 + floor(log(unif_rand()) / lq) : 1.0;
+  }
+  hdp_randdatacc_items(hdp,jj,sel,numsel);
+}
+
 void hdp_iterate(HDP *hdp, double *iterlik,
     int numiter, int doconparam, int dolik) {
   BASE *base;
   QQ *classqq;
+  BLOCK *blk;
   // DP *alldp;
   int numdp, *dpstate;
   int jj, cc, iter;
@@ -640,13 +1162,19 @@ void hdp_iterate(HDP *hdp, double *iterlik,
   numdp   = hdp->numdp;
   // alldp   = hdp->dp;
   dpstate = hdp->dpstate;
+  blk     = hdp_blocknew(hdp);
 
   for ( iter = 0 ; iter < numiter ; iter++ ) {
     rdebug1(1,"iter %d: ",iter);
+    /* Class assignments are sampled twice: first all items of every DP in
+     * blocks, without creating or emptying classes, then a random subset
+     * of the items one at a time.  See "Blocked sampling of class
+     * assignments" above. */
+    hdp_blocksweep(blk, hdp);
     for ( jj = numdp-1 ; jj >= 0 ; jj-- ) {
       rdebug2(2,"\n DP %d state %d: ",jj,dpstate[jj]);
       if ( dpstate[jj] == ACTIVE ) {
-        hdp_randdatacc(hdp, jj);
+        hdp_randdatacc_thin(blk, hdp, jj);
         hdp_randclassnt(hdp, jj);
         hdp_collecttotal(hdp, jj);
       }
@@ -669,6 +1197,7 @@ void hdp_iterate(HDP *hdp, double *iterlik,
 
     rdebug0(1,"\n");
   } /* iter */
+  hdp_blockfree(blk);
 }
 
 void hdp_dpactivate(HDP *hdp, int jj) {

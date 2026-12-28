@@ -51,6 +51,19 @@ double randgamma(double rr) {
   }
 }
 
+/* A gamma random number with shape rr and scale 1, for every rr > 0.
+ *
+ * randgamma() returns rr itself when rr <= 0.01, which is the mean of the
+ * distribution and not a draw from it.  For those shapes this function uses
+ * the fact that if X is gamma with shape rr+1 and U is uniform on (0,1)
+ * then X * U^(1/rr) is gamma with shape rr.  The result is 0.0 when the
+ * value is too small for a double, which happens often for small rr. */
+double randgamma_exact(double rr) {
+  if ( rr <= 0.0 ) return 0.0;
+  if ( rr > 0.01 ) return randgamma(rr);
+  return randgamma(rr + 1.0) * pow(unif_rand(), 1.0 / rr);
+}
+
 int randnumtable(double alpha, int numdata) {
   /* The number of tables is 1 plus the sum, over ii = 1 .. numdata-1, of
    * independent Bernoulli draws with success probability alpha/(ii+alpha).
